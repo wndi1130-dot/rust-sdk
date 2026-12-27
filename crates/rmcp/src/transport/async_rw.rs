@@ -17,7 +17,7 @@ use tokio_util::{
 
 use super::{IntoTransport, Transport};
 use crate::{
-    model::{ErrorData, RequestId},
+    model::{ErrorData, JsonRpcError, RequestId},
     service::{RxJsonRpcMessage, ServiceRole, TxJsonRpcMessage},
 };
 
@@ -70,13 +70,12 @@ const MAX_RETAINED_BUFFER_CAPACITY: usize = 64 * 1024;
 /// undermining the line-length bound.
 const OVERSIZED_LINE_PREFIX_LENGTH: usize = 8 * 1024;
 
-/// Maximum bytes buffered for a late top-level response `id` while draining an
-/// oversized line.
-const MAX_OVERSIZED_RESPONSE_ID_BYTES: usize = 256;
+/// Maximum bytes buffered for a top-level `id` while scanning a rejected line.
+const MAX_SCANNED_ID_BYTES: usize = 256;
 
 /// Maximum bytes buffered for a top-level JSON key (including quotes and
-/// escapes) in [`OversizedResponseScanner`].
-const MAX_OVERSIZED_KEY_BYTES: usize = 64;
+/// escapes) in [`MessageIdScanner`].
+const MAX_SCANNED_KEY_BYTES: usize = 64;
 
 pub struct AsyncRwTransport<Role: ServiceRole, R: AsyncRead, W: AsyncWrite> {
     read: BufReader<R>,
@@ -92,15 +91,24 @@ pub struct AsyncRwTransport<Role: ServiceRole, R: AsyncRead, W: AsyncWrite> {
     oversized_line_prefix: Vec<u8>,
     /// O(1)-memory scanner that tracks a top-level response `id` across the
     /// discarded tail when `result`/`error` precedes `id`.
-    oversized_response_scanner: OversizedResponseScanner,
+    oversized_response_scanner: MessageIdScanner,
     write: Arc<Mutex<Option<TransportWriter<Role, W>>>>,
     pending_error_response: Option<PendingErrorResponse>,
     _role: PhantomData<fn() -> Role>,
 }
 
 enum PendingErrorResponse {
-    Queue(Option<RequestId>),
+    Queue(JsonRpcError),
     Flush,
+}
+
+impl PendingErrorResponse {
+    fn invalid_request(id: Option<RequestId>) -> Self {
+        Self::Queue(JsonRpcError::new(
+            id,
+            ErrorData::invalid_request("Invalid request", None),
+        ))
+    }
 }
 
 /// Outcome of a single bounded line read.
@@ -108,20 +116,29 @@ enum LineRead {
     /// A whole `\n`-terminated line is in `line_buf`.
     Line,
     /// The line exceeded `max_line_length`; it has been dropped.
-    Oversized(Option<OversizedMessage>),
+    Oversized(Option<MessageId>),
     /// The peer closed the stream.
     Eof,
     Io(std::io::Error),
 }
 
-/// Correlatable identity recovered from the retained prefix of an oversized line.
+/// A top-level id and the direction of the message it belongs to.
 #[derive(Debug, PartialEq, Eq)]
-enum OversizedMessage {
-    /// A request with a complete `id` and `method`; reply with `-32600 Invalid request`.
+enum MessageId {
+    /// Reply to the peer that sent the request.
     Request(RequestId),
-    /// A response (`result` or `error`) with a complete `id`; surface an error to
-    /// the local caller waiting on that `id` without writing back to the peer.
+    /// Fail the local caller without writing back to the peer.
     Response(RequestId),
+}
+
+impl MessageId {
+    fn from_fields(id: RequestId, has_method: bool, has_response_field: bool) -> Option<Self> {
+        match (has_method, has_response_field) {
+            (true, false) => Some(Self::Request(id)),
+            (false, true) => Some(Self::Response(id)),
+            _ => None,
+        }
+    }
 }
 
 impl<Role: ServiceRole, R, W> AsyncRwTransport<Role, R, W>
@@ -141,7 +158,7 @@ where
             max_line_length: DEFAULT_MAX_LINE_LENGTH,
             discarding: false,
             oversized_line_prefix: Vec::new(),
-            oversized_response_scanner: OversizedResponseScanner::default(),
+            oversized_response_scanner: MessageIdScanner::default(),
             write,
             pending_error_response: None,
             _role: PhantomData,
@@ -214,7 +231,7 @@ where
                     let remaining = prefix_length - self.oversized_line_prefix.len();
                     self.oversized_line_prefix
                         .extend_from_slice(&available[..take.min(remaining)]);
-                    self.oversized_response_scanner = OversizedResponseScanner::default();
+                    self.oversized_response_scanner = MessageIdScanner::default();
                     self.oversized_response_scanner.feed(&self.line_buf);
                     self.oversized_response_scanner.feed(&available[..take]);
                     self.line_buf.clear();
@@ -259,14 +276,35 @@ where
         }
     }
 
-    fn finish_oversized_line(&mut self) -> Option<OversizedMessage> {
+    fn finish_oversized_line(&mut self) -> Option<MessageId> {
         let message = oversized_message_from_prefix(&self.oversized_line_prefix);
         self.oversized_line_prefix.clear();
         let scanner = std::mem::take(&mut self.oversized_response_scanner);
+        // Oversized requests still require a validated prefix. Only responses
+        // may recover an id from the discarded tail.
         match message {
-            Some(OversizedMessage::Request(id)) => Some(OversizedMessage::Request(id)),
-            Some(OversizedMessage::Response(_)) | None => {
-                scanner.finish().map(OversizedMessage::Response)
+            Some(MessageId::Request(_)) => message,
+            _ => scanner
+                .finish()
+                .filter(|id| matches!(id, MessageId::Response(_))),
+        }
+    }
+
+    fn handle_parse_error(&mut self) -> Option<RxJsonRpcMessage<Role>> {
+        // Scan the original bytes so a bad escape or invalid UTF-8 in the
+        // payload cannot hide a later id. Ignore uncorrelatable noise (#938).
+        let mut scanner = MessageIdScanner::default();
+        scanner.feed(&self.line_buf);
+        let id = scanner.finish()?;
+        let error = ErrorData::parse_error("Parse error", None);
+        match id {
+            MessageId::Response(id) => Some(RxJsonRpcMessage::<Role>::error(error, Some(id))),
+            MessageId::Request(id) => {
+                self.pending_error_response = Some(PendingErrorResponse::Queue(JsonRpcError::new(
+                    Some(id),
+                    error,
+                )));
+                None
             }
         }
     }
@@ -278,7 +316,7 @@ where
 /// complete, delimited `id` and `method` (for requests) or `result`/`error`
 /// (for responses) fields. Definite syntax errors, duplicate fields, and
 /// messages mixing request and response fields keep the line unanswered.
-fn oversized_message_from_prefix(prefix: &[u8]) -> Option<OversizedMessage> {
+fn oversized_message_from_prefix(prefix: &[u8]) -> Option<MessageId> {
     let prefix = prefix.strip_prefix(UTF8_BOM.as_slice()).unwrap_or(prefix);
     // An incomplete final code point is consistent with a truncated prefix.
     if std::str::from_utf8(prefix).is_err_and(|error| error.error_len().is_some()) {
@@ -303,14 +341,7 @@ fn oversized_message_from_prefix(prefix: &[u8]) -> Option<OversizedMessage> {
         Err(_) => return None,
     }
 
-    let id = fields.id?;
-    if fields.has_method && !fields.has_response_field {
-        Some(OversizedMessage::Request(id))
-    } else if fields.has_response_field && !fields.has_method {
-        Some(OversizedMessage::Response(id))
-    } else {
-        None
-    }
+    MessageId::from_fields(fields.id?, fields.has_method, fields.has_response_field)
 }
 
 #[derive(Default)]
@@ -397,7 +428,7 @@ impl<'de> DeserializeSeed<'de> for ConfirmFieldBeforeKey<'_> {
 }
 
 #[derive(Default)]
-struct OversizedResponseScanner {
+struct MessageIdScanner {
     phase: ScannerPhase,
     depth: usize,
     in_string: bool,
@@ -418,9 +449,12 @@ enum ScannerPhase {
     #[default]
     BeforeRoot,
     ExpectKeyOrEnd,
+    ExpectKey,
     Key,
     ExpectColon,
     Value,
+    PrimitiveValue,
+    AfterValue,
     Closed,
 }
 
@@ -431,7 +465,7 @@ enum ScannerField {
     Id,
 }
 
-impl OversizedResponseScanner {
+impl MessageIdScanner {
     fn feed(&mut self, bytes: &[u8]) {
         for &b in bytes {
             if self.invalid {
@@ -441,16 +475,12 @@ impl OversizedResponseScanner {
         }
     }
 
-    fn finish(self) -> Option<RequestId> {
-        if self.invalid
-            || self.phase != ScannerPhase::Closed
-            || !self.has_response_field
-            || self.has_method
-            || self.id_buf.is_empty()
-        {
+    fn finish(self) -> Option<MessageId> {
+        if self.invalid || self.phase != ScannerPhase::Closed || self.id_buf.is_empty() {
             return None;
         }
-        serde_json::from_slice::<RequestId>(self.id_buf.trim_ascii()).ok()
+        let id = serde_json::from_slice(self.id_buf.trim_ascii()).ok()?;
+        MessageId::from_fields(id, self.has_method, self.has_response_field)
     }
 
     fn step(&mut self, b: u8) {
@@ -464,6 +494,7 @@ impl OversizedResponseScanner {
                 return;
             }
             if b.is_ascii_whitespace() {
+                self.bom_matched = UTF8_BOM.len();
                 return;
             }
             if b == b'{' {
@@ -489,7 +520,7 @@ impl OversizedResponseScanner {
             {
                 self.push_id_byte(b);
             } else if self.phase == ScannerPhase::Key && self.depth == 1 {
-                if self.key_buf.len() < MAX_OVERSIZED_KEY_BYTES {
+                if self.key_buf.len() < MAX_SCANNED_KEY_BYTES {
                     self.key_buf.push(b);
                 } else {
                     self.key_overflow = true;
@@ -502,8 +533,12 @@ impl OversizedResponseScanner {
                 self.escape = true;
             } else if b == b'"' {
                 self.in_string = false;
-                if self.phase == ScannerPhase::Key && self.depth == 1 {
-                    self.finish_key();
+                if self.depth == 1 {
+                    if self.phase == ScannerPhase::Key {
+                        self.finish_key();
+                    } else if self.phase == ScannerPhase::Value {
+                        self.phase = ScannerPhase::AfterValue;
+                    }
                 }
             }
             return;
@@ -529,6 +564,20 @@ impl OversizedResponseScanner {
                     _ => self.invalid = true,
                 }
             }
+            ScannerPhase::ExpectKey => {
+                if b.is_ascii_whitespace() {
+                    return;
+                }
+                if b == b'"' {
+                    self.in_string = true;
+                    self.key_buf.clear();
+                    self.key_buf.push(b'"');
+                    self.key_overflow = false;
+                    self.phase = ScannerPhase::Key;
+                } else {
+                    self.invalid = true;
+                }
+            }
             ScannerPhase::ExpectColon => {
                 if b.is_ascii_whitespace() {
                     return;
@@ -541,6 +590,9 @@ impl OversizedResponseScanner {
             }
             ScannerPhase::Value => {
                 if self.depth == 1 {
+                    if b.is_ascii_whitespace() {
+                        return;
+                    }
                     match b {
                         b'"' => {
                             self.in_string = true;
@@ -552,31 +604,12 @@ impl OversizedResponseScanner {
                             if self.current_field == ScannerField::Id {
                                 self.invalid = true;
                             } else {
-                                self.depth += 1;
+                                self.depth = 2;
                             }
                         }
-                        b',' => {
-                            if self.current_field == ScannerField::Id
-                                && self.id_buf.trim_ascii().is_empty()
-                            {
-                                self.invalid = true;
-                            } else {
-                                self.current_field = ScannerField::Other;
-                                self.phase = ScannerPhase::ExpectKeyOrEnd;
-                            }
-                        }
-                        b'}' => {
-                            if self.current_field == ScannerField::Id
-                                && self.id_buf.trim_ascii().is_empty()
-                            {
-                                self.invalid = true;
-                            } else {
-                                self.depth = 0;
-                                self.current_field = ScannerField::Other;
-                                self.phase = ScannerPhase::Closed;
-                            }
-                        }
+                        b',' | b'}' | b']' | b':' => self.invalid = true,
                         _ => {
+                            self.phase = ScannerPhase::PrimitiveValue;
                             if self.current_field == ScannerField::Id {
                                 self.push_id_byte(b);
                             }
@@ -585,10 +618,58 @@ impl OversizedResponseScanner {
                 } else {
                     match b {
                         b'"' => self.in_string = true,
-                        b'{' | b'[' => self.depth += 1,
-                        b'}' | b']' => self.depth -= 1,
+                        b'{' | b'[' => match self.depth.checked_add(1) {
+                            Some(depth) => self.depth = depth,
+                            None => self.invalid = true,
+                        },
+                        b'}' | b']' => {
+                            self.depth -= 1;
+                            if self.depth == 1 {
+                                self.phase = ScannerPhase::AfterValue;
+                            }
+                        }
                         _ => {}
                     }
+                }
+            }
+            ScannerPhase::PrimitiveValue => {
+                if b.is_ascii_whitespace() {
+                    self.phase = ScannerPhase::AfterValue;
+                    return;
+                }
+                match b {
+                    b',' => {
+                        self.current_field = ScannerField::Other;
+                        self.phase = ScannerPhase::ExpectKey;
+                    }
+                    b'}' => {
+                        self.depth = 0;
+                        self.current_field = ScannerField::Other;
+                        self.phase = ScannerPhase::Closed;
+                    }
+                    b'"' | b'{' | b'[' | b']' | b':' => self.invalid = true,
+                    _ => {
+                        if self.current_field == ScannerField::Id {
+                            self.push_id_byte(b);
+                        }
+                    }
+                }
+            }
+            ScannerPhase::AfterValue => {
+                if b.is_ascii_whitespace() {
+                    return;
+                }
+                match b {
+                    b',' => {
+                        self.current_field = ScannerField::Other;
+                        self.phase = ScannerPhase::ExpectKey;
+                    }
+                    b'}' => {
+                        self.depth = 0;
+                        self.current_field = ScannerField::Other;
+                        self.phase = ScannerPhase::Closed;
+                    }
+                    _ => self.invalid = true,
                 }
             }
             ScannerPhase::BeforeRoot | ScannerPhase::Key | ScannerPhase::Closed => {}
@@ -615,7 +696,7 @@ impl OversizedResponseScanner {
                 self.current_field = ScannerField::Id;
             }
             "method" => {
-                if self.has_response_field {
+                if self.has_method || self.has_response_field {
                     self.invalid = true;
                     return;
                 }
@@ -638,7 +719,7 @@ impl OversizedResponseScanner {
     }
 
     fn push_id_byte(&mut self, b: u8) {
-        if self.id_buf.len() < MAX_OVERSIZED_RESPONSE_ID_BYTES {
+        if self.id_buf.len() < MAX_SCANNED_ID_BYTES {
             self.id_buf.push(b);
         } else {
             self.invalid = true;
@@ -715,11 +796,8 @@ where
             if let Some(state) = self.pending_error_response.as_mut() {
                 let mut write = self.write.lock().await;
                 let framed = write.as_mut()?;
-                if let PendingErrorResponse::Queue(id) = state {
-                    let response = TxJsonRpcMessage::<Role>::error(
-                        ErrorData::invalid_request("Invalid request", None),
-                        id.clone(),
-                    );
+                if let PendingErrorResponse::Queue(error) = state {
+                    let response = TxJsonRpcMessage::<Role>::Error(error.clone());
                     if framed.feed(response).await.is_err() {
                         return None;
                     }
@@ -741,11 +819,12 @@ where
             // incoming requests under concurrent response load.
             match self.read_line().await {
                 LineRead::Line => {}
-                LineRead::Oversized(Some(OversizedMessage::Request(id))) => {
-                    self.pending_error_response = Some(PendingErrorResponse::Queue(Some(id)));
+                LineRead::Oversized(Some(MessageId::Request(id))) => {
+                    self.pending_error_response =
+                        Some(PendingErrorResponse::invalid_request(Some(id)));
                     continue;
                 }
-                LineRead::Oversized(Some(OversizedMessage::Response(id))) => {
+                LineRead::Oversized(Some(MessageId::Response(id))) => {
                     return Some(RxJsonRpcMessage::<Role>::error(
                         ErrorData::oversized_message(self.max_line_length),
                         Some(id),
@@ -762,19 +841,20 @@ where
                     return None;
                 }
             }
-            // A returned `read_line` means a full line is buffered. Parse it
-            // (borrowing `line_buf`), then clear the buffer, keeping up to
-            // `MAX_RETAINED_BUFFER_CAPACITY` for the next read, before handling
-            // the parse result.
-            let parsed = {
-                let line = without_carriage_return(
-                    self.line_buf.strip_suffix(b"\n").unwrap_or(&self.line_buf),
-                );
-                if line.is_empty() {
-                    self.line_buf.clear();
-                    continue;
+            let line = without_carriage_return(
+                self.line_buf.strip_suffix(b"\n").unwrap_or(&self.line_buf),
+            );
+            if line.is_empty() {
+                self.line_buf.clear();
+                continue;
+            }
+            // Correlate parse errors while the complete line is still available.
+            let parsed = match try_parse_with_compatibility(line, "receive") {
+                Err(JsonRpcMessageCodecError::Serde(e)) if e.is_syntax() || e.is_eof() => {
+                    tracing::debug!("Unparsable incoming message: {e}");
+                    Ok(self.handle_parse_error())
                 }
-                try_parse_with_compatibility::<RxJsonRpcMessage<Role>>(line, "receive")
+                result => result,
             };
             self.line_buf.clear();
             self.line_buf.shrink_to(MAX_RETAINED_BUFFER_CAPACITY);
@@ -782,23 +862,9 @@ where
                 Ok(Some(msg)) => return Some(msg),
                 Ok(None) => continue,
                 Err(JsonRpcMessageCodecError::Serde(e)) => {
-                    match e.classify() {
-                        serde_json::error::Category::Syntax | serde_json::error::Category::Eof => {
-                            // The input isn't valid JSON, so there's no message id to correlate a
-                            // response to, and replying to invalid data can trigger an error storm
-                            // if the peer echoes the response back as more invalid data. This
-                            // matches the other official MCP SDKs, which ignore unparsable input.
-                            // See https://github.com/modelcontextprotocol/rust-sdk/issues/938
-                            tracing::debug!("Ignoring unparsable incoming message: {e}");
-                        }
-                        serde_json::error::Category::Data | serde_json::error::Category::Io => {
-                            // Well-formed JSON that doesn't match the expected message shape is a
-                            // real protocol error rather than unparsable input, so surface it with
-                            // an Invalid Request response instead of silently dropping it.
-                            tracing::debug!("Protocol error on incoming message: {e}");
-                            self.pending_error_response = Some(PendingErrorResponse::Queue(None));
-                        }
-                    }
+                    // Well-formed JSON with an invalid message shape is a protocol error.
+                    tracing::debug!("Protocol error on incoming message: {e}");
+                    self.pending_error_response = Some(PendingErrorResponse::invalid_request(None));
                 }
                 Err(e) => {
                     tracing::error!("Error reading from stream: {}", e);
@@ -1136,7 +1202,7 @@ mod test {
     fn oversized_prefix_recovers_request_fields_with_confirmed_delimiters(#[case] prefix: &[u8]) {
         assert_eq!(
             oversized_message_from_prefix(prefix),
-            Some(OversizedMessage::Request(RequestId::Number(1)))
+            Some(MessageId::Request(RequestId::Number(1)))
         );
     }
 
@@ -1150,7 +1216,7 @@ mod test {
     fn oversized_prefix_recovers_response_fields_with_confirmed_delimiters(#[case] prefix: &[u8]) {
         assert_eq!(
             oversized_message_from_prefix(prefix),
-            Some(OversizedMessage::Response(RequestId::Number(1)))
+            Some(MessageId::Response(RequestId::Number(1)))
         );
     }
 
@@ -1159,7 +1225,7 @@ mod test {
         let mut prefix = b"{\"id\":1,\"method\":\"ping\",\"params\":\"\xe2".to_vec();
         assert_eq!(
             oversized_message_from_prefix(&prefix),
-            Some(OversizedMessage::Request(RequestId::Number(1)))
+            Some(MessageId::Request(RequestId::Number(1)))
         );
 
         prefix.push(b'a');
@@ -1420,6 +1486,135 @@ mod test {
         );
     }
 
+    #[cfg(any(feature = "client", feature = "server"))]
+    async fn run_parse_error_test(test: impl Future<Output = ()>) {
+        // The local feature runs the service loop with spawn_local.
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            tokio::task::LocalSet::new().run_until(test),
+        )
+        .await
+        .expect("a malformed message must not leave the request pending");
+    }
+
+    #[cfg(feature = "client")]
+    #[rstest::rstest]
+    #[case::integer_id(br"Deploy finished \ud83d", false)]
+    #[case::string_id(br"Deploy finished \ud83d", true)]
+    #[case::invalid_utf8(b"bad \xff", false)]
+    #[tokio::test(start_paused = true)]
+    async fn parse_error_fails_pending_call_and_recovers(
+        #[case] text: &[u8],
+        #[case] string_id: bool,
+    ) {
+        use tokio::io::AsyncWriteExt;
+
+        use crate::{
+            RoleClient, ServiceError,
+            model::{CallToolRequestParams, ErrorCode, InitializeResult},
+            service::serve_directly,
+        };
+
+        run_parse_error_test(async {
+            let (io, peer) = tokio::io::duplex(4096);
+            let client = serve_directly::<RoleClient, _, _, _, _>(
+                (),
+                io,
+                Some(InitializeResult::default().into()),
+            );
+            let mut peer = BufReader::new(peer);
+            let mut reply = async |text: &[u8]| {
+                let mut line = String::new();
+                peer.read_line(&mut line).await.unwrap();
+                let request: serde_json::Value = serde_json::from_str(&line).unwrap();
+                assert_eq!(request["method"], "tools/call");
+                let id = if string_id {
+                    serde_json::json!(request["id"].to_string())
+                } else {
+                    request["id"].clone()
+                };
+                let response = [
+                    br#"{"result":{"content":[{"type":"text","text":""#,
+                    text,
+                    br#""}]},"jsonrpc":"2.0","id":"#,
+                    format!("{id}}}\n").as_bytes(),
+                ]
+                .concat();
+                peer.get_mut().write_all(&response).await.unwrap();
+            };
+
+            let params = CallToolRequestParams::new("probe");
+            let (result, ()) = tokio::join!(client.call_tool(params.clone()), reply(text));
+            assert!(matches!(
+                result,
+                Err(ServiceError::McpError(error)) if error.code == ErrorCode::PARSE_ERROR
+            ));
+            let (result, ()) = tokio::join!(client.call_tool(params), reply(b"ok"));
+            assert_eq!(result.unwrap().content.len(), 1);
+            client.cancel().await.unwrap();
+        })
+        .await;
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test(start_paused = true)]
+    async fn parse_error_replies_to_request_and_recovers() {
+        use tokio::io::AsyncWriteExt;
+
+        use crate::{RoleServer, ServerHandler, service::serve_directly};
+
+        struct Server;
+        impl ServerHandler for Server {}
+
+        run_parse_error_test(async {
+            let (io, peer) = tokio::io::duplex(4096);
+            let server = serve_directly::<RoleServer, _, _, _, _>(Server, io, None);
+            let mut peer = BufReader::new(peer);
+            let mut exchange = async |request: &str| {
+                peer.get_mut().write_all(request.as_bytes()).await.unwrap();
+                peer.get_mut().write_all(b"\n").await.unwrap();
+                let mut line = String::new();
+                peer.read_line(&mut line).await.unwrap();
+                serde_json::from_str::<serde_json::Value>(&line).unwrap()
+            };
+            let reply = exchange(
+                r#"{"jsonrpc":"2.0","method":"tools/call","params":{"name":"probe","arguments":{"text":"\ud83d"}},"id":"call-1"}"#,
+            )
+            .await;
+            assert_eq!(
+                reply,
+                serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": "call-1",
+                    "error": {"code": -32700, "message": "Parse error"},
+                }),
+            );
+
+            let reply = exchange(r#"{"jsonrpc":"2.0","method":"ping","id":2}"#).await;
+            assert_eq!(reply["id"], 2);
+            assert!(reply["result"].is_object());
+            server.cancel().await.unwrap();
+        })
+        .await;
+    }
+
+    #[cfg(feature = "server")]
+    #[tokio::test]
+    async fn parse_error_in_an_error_response_is_local() {
+        use tokio::io::AsyncReadExt;
+
+        let input = br#"{"jsonrpc":"2.0","id":"a\u0031","error":{"code":-32603,"message":"\ud83d"}}
+"#;
+        let (writer, mut peer) = tokio::io::duplex(4096);
+        let mut transport = AsyncRwTransport::new_server(&input[..], writer);
+        let (error, id) = transport.receive().await.unwrap().into_error().unwrap();
+        assert_eq!(error.code, crate::model::ErrorCode::PARSE_ERROR);
+        assert_eq!(id, Some(RequestId::String("a1".into())));
+        assert!(transport.receive().await.is_none());
+        drop(transport);
+        assert_eq!(peer.read(&mut [0]).await.unwrap(), 0);
+    }
+
     #[cfg(feature = "server")]
     #[tokio::test]
     async fn receive_ignores_parse_error() {
@@ -1437,12 +1632,27 @@ mod test {
 
         client_w
             .write_all(
-                b"not json\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+                br#"not json
+Starting server...
+{broken
+{"jsonrpc":"2.0","method":"notifications/message","params":{"id":1,"data":"\ud83d"}}
+{"jsonrpc":"2.0","method":"ping","id":"\ud83d"}
+{"id":1,"log":"\ud83d"}
+{"jsonrpc":"2.0","result":"\ud83d","id":1,"id":2}
+{"jsonrpc":"2.0","method":"ping","result":"\ud83d","id":3}
+{"jsonrpc":"2.0","method":"ping","method":"\ud83d","id":4}
+{"jsonrpc":"2.0","id":5,"method":"ping" "id":6}
+{"jsonrpc":"2.0","id":7,"method":"ping" "result":{}}
+{"jsonrpc":"2.0","id":8,"result":{"ok":true} "method":"ping"}
+{"jsonrpc":"2.0","id":9,"method":}
+{"jsonrpc":"2.0","id":10,"method":"ping","params":]}
+{"jsonrpc":"2.0","method":"notifications/initialized"}
+"#,
             )
             .await
             .unwrap();
 
-        // The unparsable line is skipped and the next valid message is still yielded.
+        // Lines without an unambiguous top-level id must not hide the next valid message.
         let received = transport
             .receive()
             .await
